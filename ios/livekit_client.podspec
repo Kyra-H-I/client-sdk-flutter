@@ -19,8 +19,9 @@ Pod::Spec.new do |s|
   # PINNED BACK from 144.7559.09. That Darwin build regressed iOS teardown paths:
   # flutter-webrtc #2148 (MediaRecorder.stop crashes on .09, works on .01) and
   # #2153 (EXC_BAD_ACCESS on a background thread when a track is disposed).
-  # .01 is what flutter_webrtc 1.4.0 shipped, i.e. the build that ran clean for us.
+  # .08 is the last build before .09 that still carries the audio-processing API this
+  # package compiles against; .01 and .04 lack it, so pinning there fails to build.
   # Only the binary moves — no Dart or ObjC change.
-  s.dependency 'WebRTC-SDK', '144.7559.01'
+  s.dependency 'WebRTC-SDK', '144.7559.08'
   s.dependency 'flutter_webrtc'
 end
