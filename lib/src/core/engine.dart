@@ -24,6 +24,7 @@ import 'package:collection/collection.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:meta/meta.dart';
+import 'package:synchronized/synchronized.dart' as sync;
 
 import '../e2ee/e2ee_manager.dart';
 import '../e2ee/options.dart';
@@ -126,6 +127,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   DateTime? _reconnectStart;
 
   bool _isClosed = false;
+
+  // Serializes cleanUp() so a second caller waits for the first to finish
+  // instead of racing it through the publisher/subscriber null-out below.
+  final _cleanUpLock = sync.Lock();
 
   bool get isClosed => _isClosed;
 
@@ -283,15 +288,26 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   }
 
   // resets internal state to a re-usable state
-  Future<void> cleanUp() async {
+  /// Detach-then-dispose both transports. Detaching *before* the await closes the
+  /// check-then-act window: a concurrent caller can no longer observe a transport
+  /// that is already being torn down. Callers must hold [_cleanUpLock].
+  Future<void> _disposeTransportsLocked() async {
+    final publisherToDispose = publisher;
+    publisher = null;
+    final subscriberToDispose = subscriber;
+    subscriber = null;
+
+    await publisherToDispose?.dispose();
+    await subscriberToDispose?.dispose();
+  }
+
+  Future<void> cleanUp() => _cleanUpLock.synchronized(_cleanUpLocked);
+
+  Future<void> _cleanUpLocked() async {
     logger.fine('[$objectId] cleanUp()');
 
-    await publisher?.dispose();
-    publisher = null;
+    await _disposeTransportsLocked();
     _hasPublished = false;
-
-    await subscriber?.dispose();
-    subscriber = null;
 
     await signalClient.cleanUp();
 
@@ -1192,17 +1208,17 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     try {
       events.emit(const EngineFullRestartingEvent());
 
-      if (signalClient.connectionState == ConnectionState.connected) {
-        await signalClient.cleanUp();
-      }
+      // Same lock as cleanUp(): restartConnection tears down the very same
+      // transports, so the two must never run concurrently.
+      await _cleanUpLock.synchronized(() async {
+        if (signalClient.connectionState == ConnectionState.connected) {
+          await signalClient.cleanUp();
+        }
 
-      await publisher?.dispose();
-      publisher = null;
+        await _disposeTransportsLocked();
 
-      _resetPublisherConnection();
-
-      await subscriber?.dispose();
-      subscriber = null;
+        _resetPublisherConnection();
+      });
 
       _reliableDCSub = null;
       _reliableDCPub = null;

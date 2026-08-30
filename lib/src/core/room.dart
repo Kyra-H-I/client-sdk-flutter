@@ -17,6 +17,7 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:collection/collection.dart';
 import 'package:meta/meta.dart';
+import 'package:synchronized/synchronized.dart' as sync;
 
 import '../audio/audio_manager.dart';
 import '../core/signal_client.dart';
@@ -69,6 +70,7 @@ import 'pending_track_queue.dart';
 /// * active speakers are different
 /// {@category Room}
 class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
+  final _cleanUpLock = sync.Lock();
   // expose engine's params
   /// connection state of the room
   ConnectionState get connectionState => engine.connectionState;
@@ -1050,7 +1052,10 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
 extension RoomPrivateMethods on Room {
   // resets internal state to a re-usable state
-  Future<void> _cleanUp({bool disposeLocalParticipant = true}) async {
+  Future<void> _cleanUp({bool disposeLocalParticipant = true}) =>
+      _cleanUpLock.synchronized(() => _cleanUpLocked(disposeLocalParticipant: disposeLocalParticipant));
+
+  Future<void> _cleanUpLocked({bool disposeLocalParticipant = true}) async {
     logger.fine('[${objectId}] cleanUp()');
 
     // clean up RemoteParticipants
