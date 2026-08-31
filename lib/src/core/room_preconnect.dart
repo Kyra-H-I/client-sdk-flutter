@@ -16,6 +16,7 @@ import 'dart:async';
 
 import '../logger.dart';
 import '../preconnect/pre_connect_audio_buffer.dart';
+import '../track/options.dart' show AudioCaptureOptions;
 import 'room.dart';
 
 extension RoomPreConnect on Room {
@@ -70,4 +71,55 @@ extension RoomPreConnect on Room {
       rethrow;
     }
   }
+
+  /// Manual-mode counterpart of [withPreConnectAudio], for apps whose agent
+  /// participant becomes ACTIVE before it can actually receive the buffer
+  /// (e.g. an agent that joins the room first and registers its byte-stream
+  /// handler only once its pipeline is up). The built-in agent-active trigger
+  /// is disabled; the app calls [sendPreConnectAudioTo] at its own readiness
+  /// signal, or [resetPreConnectAudio] to discard.
+  ///
+  /// A watcher is armed here so that HOWEVER delivery settles — sent, failed,
+  /// or [timeout] elapsed with no send — capture stops and the buffer is
+  /// released; [preConnectAudioDone] completes (or errors) at that moment.
+  ///
+  /// Throws when audio capture cannot start (see
+  /// [PreConnectAudioBuffer.startRecording]); nothing is left armed in that
+  /// case.
+  Future<void> startPreConnectAudio({
+    Duration timeout = const Duration(seconds: 20),
+    AudioCaptureOptions? captureOptions,
+    PreConnectOnError? onError,
+  }) async {
+    preConnectAudioBuffer.setErrorHandler(onError);
+    await preConnectAudioBuffer.startRecording(
+      timeout: timeout,
+      autoSendOnAgentActive: false,
+      captureOptions: captureOptions,
+    );
+    unawaited(() async {
+      try {
+        await preConnectAudioBuffer.agentReadyFuture;
+      } catch (error, stackTrace) {
+        logger.warning('[Preconnect] manual buffer not delivered: $error', error, stackTrace);
+      } finally {
+        await preConnectAudioBuffer.reset();
+      }
+    }());
+  }
+
+  /// Sends the manual-mode buffer to [agentIdentity]. One shot; rethrows on a
+  /// failed send (the watcher armed by [startPreConnectAudio] releases the
+  /// capture either way).
+  Future<void> sendPreConnectAudioTo(String agentIdentity) => preConnectAudioBuffer.sendToAgent(agentIdentity);
+
+  /// Discards the manual-mode buffer without sending (e.g. the readiness
+  /// signal arrived but no agent participant is visible to deliver to).
+  Future<void> resetPreConnectAudio() => preConnectAudioBuffer.reset();
+
+  /// Settles when manual-mode delivery does: completes once the buffer was
+  /// sent, errors on a failed send or on [startPreConnectAudio]'s timeout
+  /// elapsing with no send. Lets the app tie UI state ("already listening")
+  /// to whether buffered speech can still reach the agent.
+  Future<void> get preConnectAudioDone => preConnectAudioBuffer.agentReadyFuture;
 }

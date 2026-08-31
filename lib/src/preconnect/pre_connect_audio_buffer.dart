@@ -26,6 +26,7 @@ import '../support/native.dart';
 import '../support/platform.dart';
 import '../support/reusable_completer.dart';
 import '../track/local/audio.dart';
+import '../track/options.dart' show AudioCaptureOptions;
 import '../types/data_stream.dart';
 import '../types/other.dart';
 import '../types/participant_state.dart';
@@ -105,10 +106,24 @@ class PreConnectAudioBuffer {
   /// [agentReadyFuture] completes with an error and callers should [reset] the
   /// buffer.
   ///
+  /// [autoSendOnAgentActive] (default true) preserves that behaviour. Pass
+  /// false when the AGENT participant being "active" does not mean it can
+  /// receive the buffer yet — e.g. an agent that joins the room first and
+  /// registers its byte-stream handler only once its pipeline is up. The app
+  /// then decides the send moment itself (its own readiness signal) and calls
+  /// [sendToAgent]; [timeout] still bounds how long the buffer waits for that.
+  ///
+  /// [captureOptions] configures the capture track. The buffered track becomes
+  /// THE published microphone track at connect, so leaving this unset silently
+  /// runs the whole session on [AudioCaptureOptions] defaults rather than the
+  /// app's own audio configuration.
+  ///
   /// Ensure microphone permissions are granted before calling this.
   /// Audio capture may fail without permissions.
   Future<void> startRecording({
     Duration timeout = const Duration(seconds: 20),
+    bool autoSendOnAgentActive = true,
+    AudioCaptureOptions? captureOptions,
   }) async {
     if (_isRecording) {
       logger.warning('Already recording');
@@ -119,7 +134,7 @@ class PreConnectAudioBuffer {
     // Set up timeout for agent readiness
     _agentReadyManager.setTimer(timeout, timeoutReason: 'Agent did not become ready within timeout');
 
-    _localTrack = await LocalAudioTrack.create();
+    _localTrack = await LocalAudioTrack.create(captureOptions);
     logger.fine('[Preconnect audio] created local track ${_localTrack!.mediaStreamTrack.id}');
 
     final rendererId = Uuid().v4();
@@ -173,19 +188,21 @@ class PreConnectAudioBuffer {
       }
     });
 
-    // Listen for agent readiness and send the buffer when active.
-    _participantStateListener = _room.events.on<ParticipantStateUpdatedEvent>(
-        filter: (event) => event.participant.kind == ParticipantKind.AGENT && event.state == ParticipantState.active,
-        (event) async {
-      logger.info('[Preconnect audio] Agent is active: ${event.participant.identity}');
-      try {
-        await sendAudioData(agents: [event.participant.identity]);
-        _agentReadyManager.complete();
-      } catch (error) {
-        _agentReadyManager.completeError(error);
-        _onError?.call(error);
-      }
-    });
+    if (autoSendOnAgentActive) {
+      // Listen for agent readiness and send the buffer when active.
+      _participantStateListener = _room.events.on<ParticipantStateUpdatedEvent>(
+          filter: (event) => event.participant.kind == ParticipantKind.AGENT && event.state == ParticipantState.active,
+          (event) async {
+        logger.info('[Preconnect audio] Agent is active: ${event.participant.identity}');
+        try {
+          await sendAudioData(agents: [event.participant.identity]);
+          _agentReadyManager.complete();
+        } catch (error) {
+          _agentReadyManager.completeError(error);
+          _onError?.call(error);
+        }
+      });
+    }
 
     _localTrackPublishedEvent = _room.events.waitFor<LocalTrackPublishedEvent>(
       duration: Duration(seconds: 10),
@@ -263,6 +280,23 @@ class PreConnectAudioBuffer {
   Future<void> dispose() async {
     await reset();
     logger.info('[Preconnect audio] disposed');
+  }
+
+  /// Manually sends the buffer to one agent (the `autoSendOnAgentActive: false`
+  /// counterpart of the built-in listener) and settles [agentReadyFuture] the
+  /// same way that listener does: complete on a delivered buffer, error — after
+  /// notifying the error handler — on a failed send, so a caller waiting on
+  /// [agentReadyFuture] to [reset] the buffer behaves identically in both modes.
+  Future<void> sendToAgent(String agentIdentity) async {
+    logger.info('[Preconnect audio] manual send to agent: $agentIdentity');
+    try {
+      await sendAudioData(agents: [agentIdentity]);
+      _agentReadyManager.complete();
+    } catch (error) {
+      _agentReadyManager.completeError(error);
+      _onError?.call(error);
+      rethrow;
+    }
   }
 
   /// Sends the currently buffered audio to one or more agent identities.
