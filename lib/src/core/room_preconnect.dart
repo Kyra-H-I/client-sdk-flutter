@@ -92,20 +92,26 @@ extension RoomPreConnect on Room {
     PreConnectOnError? onError,
   }) async {
     preConnectAudioBuffer.setErrorHandler(onError);
-    await preConnectAudioBuffer.startRecording(
-      timeout: timeout,
-      autoSendOnAgentActive: false,
-      captureOptions: captureOptions,
-    );
+    // Arm the watcher BEFORE starting: a capture that fails to start settles
+    // agentReadyFuture with its error, and without a listener already attached
+    // that error would surface as an unhandled async error while the caller is
+    // busy degrading to a plain connect. Reading the future here binds to the
+    // same completer startRecording's timer and completions settle.
+    final done = preConnectAudioBuffer.agentReadyFuture;
     unawaited(() async {
       try {
-        await preConnectAudioBuffer.agentReadyFuture;
+        await done;
       } catch (error, stackTrace) {
         logger.warning('[Preconnect] manual buffer not delivered: $error', error, stackTrace);
       } finally {
         await preConnectAudioBuffer.reset();
       }
     }());
+    await preConnectAudioBuffer.startRecording(
+      timeout: timeout,
+      autoSendOnAgentActive: false,
+      captureOptions: captureOptions,
+    );
   }
 
   /// Sends the manual-mode buffer to [agentIdentity]. One shot; rethrows on a
@@ -121,5 +127,10 @@ extension RoomPreConnect on Room {
   /// sent, errors on a failed send or on [startPreConnectAudio]'s timeout
   /// elapsing with no send. Lets the app tie UI state ("already listening")
   /// to whether buffered speech can still reach the agent.
+  ///
+  /// Read it ONCE, after [startPreConnectAudio] returns and before delivery
+  /// settles, and hold the future: the underlying completer is recreated after
+  /// completion, so a read after settlement returns a fresh, never-completing
+  /// future.
   Future<void> get preConnectAudioDone => preConnectAudioBuffer.agentReadyFuture;
 }

@@ -134,7 +134,19 @@ class PreConnectAudioBuffer {
     // Set up timeout for agent readiness
     _agentReadyManager.setTimer(timeout, timeoutReason: 'Agent did not become ready within timeout');
 
-    _localTrack = await LocalAudioTrack.create(captureOptions);
+    try {
+      _localTrack = await LocalAudioTrack.create(captureOptions);
+    } catch (error) {
+      // Without this, a failed create left _isRecording stuck true for the
+      // Room's life and the readiness timer armed above later fired
+      // completeError into a future that may have no listener yet — surfacing
+      // as an unhandled async error long after the caller already degraded.
+      logger.severe('[Preconnect audio] failed to create local track: $error');
+      _isRecording = false;
+      _agentReadyManager.completeError(error);
+      _onError?.call(error);
+      rethrow;
+    }
     logger.fine('[Preconnect audio] created local track ${_localTrack!.mediaStreamTrack.id}');
 
     final rendererId = Uuid().v4();
@@ -208,6 +220,13 @@ class PreConnectAudioBuffer {
       duration: Duration(seconds: 10),
       filter: (event) => event.participant == _room.localParticipant,
     );
+    // waitFor throws a TimeoutException into this future when nothing publishes
+    // a local track within its window; if no send is ever attempted (the agent
+    // never became ready, the connect failed) nobody awaits it and the error
+    // surfaces as an unhandled async error. Pre-attach a silent listener —
+    // sendAudioData's own await of the original future still sees the real
+    // result or error.
+    unawaited(_localTrackPublishedEvent!.then((_) {}, onError: (_) {}));
 
     // Emit the started event
     _room.events.emit(PreConnectAudioBufferStartedEvent(
